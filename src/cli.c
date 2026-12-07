@@ -29,7 +29,7 @@ static void _read_arg_and_copy(int argc, char **argv, int i, char *arg_str) {
       return;
 
    char *arg = argv[i];
-   strncpy(arg_str, arg, CLI_STR_CAPACITY);
+   strncpy(arg_str, arg, CLI_STR_CAPACITY - 1);
    arg_str[CLI_STR_CAPACITY - 1] = '\0'; // just in case
 }
 
