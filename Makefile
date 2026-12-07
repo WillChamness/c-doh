@@ -10,7 +10,7 @@ LDFLAGS = $(shell pkg-config --libs openssl)
 
 SRC_DIR = src
 BUILD_DIR = build/$(MODE)
-TARGET = $(BUILD_DIR)/main.out
+TARGET = $(BUILD_DIR)/cdoh
 
 SRCS = cli.c dns_proxy.c http.c https.c main.c stringslice.c
 OBJS = $(SRCS:%.c=$(BUILD_DIR)/%.o)
