@@ -5,7 +5,7 @@ This repo contains the code for a minimal DNS-over-HTTPS server written in C.
 A custom HTTP handler is used for the HTTPS client. As a result, the only external dependency
 that this project relies on is `OpenSSL` for encrypting and decrypting data via TLS.
 
-Furthermore, this project relies on POSIX-compliant systems for networking.
+Furthermore, this project relies on POSIX-compliant systems for networking and multithreading.
 
 # Usage
 ```
