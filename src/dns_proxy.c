@@ -1,6 +1,8 @@
 #include <assert.h>
 #include <netdb.h>
-#include <stdbool.h>
+#include <pthread.h>
+#include <stdbool.h> 
+#include <stdio.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -9,6 +11,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 
+#include "cli.h"
 #include "http.h"
 #include "https.h"
 #include "stringslice.h"
@@ -16,10 +19,17 @@
 
 #define DNS_MSG_CAPACITY 512
 #define DNS_HEADER_LEN 12
+#define DNS_FLAGS 0
 #define HTTP_MSG_CAPACITY (16 * 1024)
 
-static char _http_msg[HTTP_MSG_CAPACITY + 1];
-static char _dns_msg[DNS_MSG_CAPACITY + 1];
+typedef struct {
+   int udp_sockfd;
+   char http_msg[HTTP_MSG_CAPACITY];
+   char dns_msg[DNS_MSG_CAPACITY];
+   int dns_msg_len;
+   struct sockaddr peer_addr;
+   socklen_t peer_addr_len;
+} _HandleRequestArgs;
 
 static int _init_tcp_sockfd(char *server, char *port, bool use_ipv4, bool use_ipv6) {
    int sockfd, conn_err, gai_errno;
@@ -114,129 +124,173 @@ static ParseIntResult _parse_content_length(StrSlice candidate) {
    return slcparse_int(content_length_value);
 }
 
-void run_dns_proxy(int udp_sockfd, char *https_server, char *https_port, bool use_ipv4, bool use_ipv6, bool trust_ssl_peer) {
-   const int DNS_FLAGS = 0;
+void *_handle_request(void *tinfo) {
    const unsigned int MAX_PORT = 65535;
-   int udp_sockfd_family, tcp_sockfd, http_request_length, http_response_body_length, http_bytes_read, http_bytes_written, dns_bytes_read, dns_bytes_written;
-   struct sockaddr_in peer_addr_4;
-   struct sockaddr_in6 peer_addr_6;
-   socklen_t peer_addr_len;
+   _HandleRequestArgs *args;
+   int tcp_sockfd, http_request_length, http_bytes_read, http_bytes_written, http_response_content_length, dns_bytes_written;
    SSL_Init_Result ssl_result;
    ParseUIntResult parsed_https_port;
    ParseIntResult parsed_response_content_length;
    StrSlice header, body, in, out, next;
 
-   udp_sockfd_family = _get_socket_family(udp_sockfd);
-   if(udp_sockfd_family == -1) {
-      perror("Unable to get socket family of the UDP socket");
-      return;
-   }
-   if(udp_sockfd_family != AF_INET && udp_sockfd_family != AF_INET6) {
-      fprintf(stderr, "Invalid socket type bound to UDP: %d (expected %d or %d)", udp_sockfd_family, AF_INET, AF_INET6);
-      return;
+   assert(tinfo != NULL);
+   args = (_HandleRequestArgs *)tinfo;
+   assert(0 <= args->dns_msg_len && args->dns_msg_len <= DNS_MSG_CAPACITY);
+
+   parsed_https_port = slcparse_uint(strborrow(CLI_ARGS.https_port));
+   assert(parsed_https_port.ok && parsed_https_port.n <= MAX_PORT);
+
+   tcp_sockfd = _init_tcp_sockfd(CLI_ARGS.https_server, CLI_ARGS.https_port, CLI_ARGS.use_ipv4, CLI_ARGS.use_ipv6);
+   if(tcp_sockfd == -1) {
+      flockfile(stderr);
+      fputs("Cannot connect to HTTPS server\n", stderr);
+      funlockfile(stderr);
+      goto done;
    }
 
-   parsed_https_port = slcparse_uint(strborrow(https_port));
-   if(!parsed_https_port.ok || parsed_https_port.n > MAX_PORT) {
-      fprintf(stderr, "'%s' is not a valid port\n", https_port);
-      return;
+   ssl_result = init_ssl_conn(tcp_sockfd, CLI_ARGS.https_server, CLI_ARGS.trust_ssl_peer);
+   if(ssl_result.ctx == NULL || ssl_result.ssl == NULL) {
+      flockfile(stderr);
+      fputs("SSL context or connection is invalid\n", stderr);
+      funlockfile(stderr);
+      close(tcp_sockfd);
+      goto close_conn;
    }
+
+   http_request_length = init_http_header(args->http_msg, HTTP_MSG_CAPACITY, HTTP_POST, "/dns-query", HTTP_1_1, CLI_ARGS.https_server, (uint16_t)parsed_https_port.n);
+   http_request_length += add_http_header(args->http_msg, http_request_length, HTTP_MSG_CAPACITY, "Accept", "application/dns-message");
+   http_request_length += add_http_header(args->http_msg, http_request_length, HTTP_MSG_CAPACITY, "Content-Type", "application/dns-message");
+   http_request_length += add_content_length(args->http_msg, http_request_length, HTTP_MSG_CAPACITY, args->dns_msg_len);
+   http_request_length += add_http_body(args->http_msg, http_request_length, HTTP_MSG_CAPACITY, args->dns_msg, args->dns_msg_len);
+
+   if(http_request_length > HTTP_MSG_CAPACITY) {
+      flockfile(stderr);
+      fprintf(stderr, "Unable to initialize HTTP request: need %d bytes, max is %d\n", http_request_length, HTTP_MSG_CAPACITY);
+      funlockfile(stderr);
+      goto free_ssl;
+   }
+
+   http_bytes_written = https_send(ssl_result.ssl, args->http_msg, http_request_length);
+   if(http_bytes_written < 0) {
+      flockfile(stderr);
+      fputs("OpenSSL error while sending HTTPS data\n", stderr);
+      ERR_print_errors_fp(stderr);
+      funlockfile(stderr);
+      goto free_ssl;
+   }
+   http_bytes_read = https_recv(ssl_result.ssl, args->http_msg, HTTP_MSG_CAPACITY);
+   if(http_bytes_read <= 0) {
+      flockfile(stderr);
+      fputs("Error while reading HTTPS data\n", stderr);
+      ERR_print_errors_fp(stderr);
+      funlockfile(stderr);
+      goto free_ssl;
+   }
+   if(http_bytes_read > HTTP_MSG_CAPACITY) {
+      flockfile(stderr);
+      fprintf(stderr, "Received %d bytes from HTTPS server, max is %d\n", http_bytes_read, HTTP_MSG_CAPACITY);
+      funlockfile(stderr);
+      goto free_ssl;
+   }
+
+   slcsplit(slcnew(args->http_msg, (unsigned int)http_bytes_read), "\r\n\r\n", &header, &body);
+   if(body.len == 0) {
+      fputs("HTTPS server did not include body with response\n", stderr);
+      goto free_ssl;
+   }
+   http_response_content_length = -1;
+   in = header;
+   do {
+      slcsplit(in, "\r\n", &out, &next);
+      in = next;
+
+      parsed_response_content_length = _parse_content_length(out);
+      if(parsed_response_content_length.ok && parsed_response_content_length.n >= 0) {
+         http_response_content_length = parsed_response_content_length.n;
+         break;
+      }
+   } while(next.len > 0);
+
+   if(http_response_content_length <= 0) {
+      flockfile(stderr);
+      fputs("HTTPS server did not include body with response\n", stderr);
+      funlockfile(stderr);
+      goto free_ssl;
+   }
+   if(http_response_content_length < DNS_HEADER_LEN || DNS_MSG_CAPACITY < http_response_content_length) {
+      flockfile(stderr);
+      fputs("HTTPS response body contains invalid DNS message\n", stderr);
+      funlockfile(stderr);
+      goto free_ssl;
+   }
+
+   dns_bytes_written = sendto(args->udp_sockfd, body.s, body.len, DNS_FLAGS, &args->peer_addr, args->peer_addr_len);
+   if(dns_bytes_written <= 0) {
+      flockfile(stderr);
+      perror("Warning: error occurred while sending over DNS");
+      funlockfile(stderr);
+   }
+
+   free_ssl:
+      SSL_shutdown(ssl_result.ssl);
+      SSL_free(ssl_result.ssl);
+      SSL_CTX_free(ssl_result.ctx);
+   close_conn:
+      close(tcp_sockfd);
+   done:
+      free(tinfo);
+      return NULL;
+}
+
+void run_dns_proxy(int udp_sockfd) {
+   int udp_sockfd_family, pthread_retval;
+   _HandleRequestArgs *args;
+   pthread_t thread;
+
+   udp_sockfd_family = _get_socket_family(udp_sockfd);
+   assert(udp_sockfd_family != -1);
+   assert(udp_sockfd_family == AF_INET || udp_sockfd_family == AF_INET6); 
 
    while(true) {
-      if(udp_sockfd_family == AF_INET) {
-         peer_addr_len = sizeof(peer_addr_4);
-         memset(&peer_addr_4, 0, peer_addr_len);
-         dns_bytes_read = recvfrom(udp_sockfd, _dns_msg, DNS_MSG_CAPACITY, DNS_FLAGS, (struct sockaddr *)&peer_addr_4, &peer_addr_len);
+      args = malloc(sizeof(_HandleRequestArgs));
+      if(args == NULL) {
+         flockfile(stderr);
+         fputs("Unrecoverable error: cannot allocate memory to handle DNS request\n", stderr);
+         funlockfile(stderr);
+         break;
       }
-      else {
-         peer_addr_len = sizeof(peer_addr_4);
-         memset(&peer_addr_6, 0, peer_addr_len);
-         dns_bytes_read = recvfrom(udp_sockfd, _dns_msg, DNS_MSG_CAPACITY, DNS_FLAGS, (struct sockaddr *)&peer_addr_6, &peer_addr_len);
-      }
-      _dns_msg[dns_bytes_read] = '\0';
-      if(dns_bytes_read < DNS_HEADER_LEN)
-         continue;
-      
-      tcp_sockfd = _init_tcp_sockfd(https_server, https_port, use_ipv4, use_ipv6);
-      if(tcp_sockfd == -1) {
-         fputs("Cannot connect to HTTPS server\n", stderr);
-         continue;
-      }
-
-      ssl_result = init_ssl_conn(tcp_sockfd, https_server, trust_ssl_peer);
-      if(ssl_result.ctx == NULL || ssl_result.ssl == NULL) {
-         fputs("SSL context or connection is invalid\n", stderr);
-         goto done;
-      }
-
-      http_request_length = init_http_header(_http_msg, HTTP_MSG_CAPACITY, HTTP_POST, "/dns-query", HTTP_1_1, https_server, (uint16_t)parsed_https_port.n);
-      http_request_length += add_http_header(_http_msg, http_request_length, HTTP_MSG_CAPACITY, "Accept", "application/dns-message");
-      http_request_length += add_http_header(_http_msg, http_request_length, HTTP_MSG_CAPACITY, "Content-Type", "application/dns-message");
-      http_request_length += add_content_length(_http_msg, http_request_length, HTTP_MSG_CAPACITY, dns_bytes_read);
-      http_request_length += add_http_body(_http_msg, http_request_length, HTTP_MSG_CAPACITY, _dns_msg, dns_bytes_read);
-
-      if(http_request_length > HTTP_MSG_CAPACITY) {
-         fprintf(stderr, "Unable to initialize HTTP request: need %d bytes, max is %d\n", http_request_length, HTTP_MSG_CAPACITY);
-         goto free_ssl;
-      }
-
-      http_bytes_written = https_send(ssl_result.ssl, _http_msg, http_request_length);
-      if(http_bytes_written < 0) {
-         fputs("OpenSSL error while sending HTTPS data\n", stderr);
-         ERR_print_errors_fp(stderr);
-         goto free_ssl;
-      }
-      http_bytes_read = https_recv(ssl_result.ssl, _http_msg, HTTP_MSG_CAPACITY);
-      if(http_bytes_read <= 0) {
-         fputs("Error while reading HTTPS data\n", stderr);
-         ERR_print_errors_fp(stderr);
-         goto free_ssl;
-      }
-      if(http_bytes_read > HTTP_MSG_CAPACITY) {
-         fprintf(stderr, "Received %d bytes from HTTPS server, max is %d\n", http_bytes_read, HTTP_MSG_CAPACITY);
-         goto free_ssl;
-      }
-
-      slcsplit(slcnew(_http_msg, (unsigned int)http_bytes_read), "\r\n\r\n", &header, &body);
-      if(body.len == 0) {
-         fputs("HTTPS server did not include body with response\n", stderr);
-         goto free_ssl;
-      }
-      http_response_body_length = -1;
-      in = header;
-      do {
-         slcsplit(in, "\r\n", &out, &next);
-         in = next;
-
-         parsed_response_content_length = _parse_content_length(out);
-         if(parsed_response_content_length.ok && parsed_response_content_length.n >= 0) {
-            http_response_body_length = parsed_response_content_length.n;
-            break;
-         }
-      } while(next.len > 0);
-
-      if(http_response_body_length <= 0) {
-         fputs("HTTPS server did not include body with response\n", stderr);
-         goto free_ssl;
-      }
-      if(http_response_body_length < DNS_HEADER_LEN || DNS_MSG_CAPACITY < http_response_body_length) {
-         fputs("HTTPS server contains response that cannot be contained in DNS message\n", stderr);
-         goto free_ssl;
-      }
-
+      args->udp_sockfd = udp_sockfd;
       if(udp_sockfd_family == AF_INET)
-         dns_bytes_written = sendto(udp_sockfd, body.s, body.len, DNS_FLAGS, (struct sockaddr *)&peer_addr_4, peer_addr_len);
+         args->peer_addr_len = sizeof(struct sockaddr_in);
       else
-         dns_bytes_written = sendto(udp_sockfd, body.s, body.len, DNS_FLAGS, (struct sockaddr *)&peer_addr_6, peer_addr_len);
-      if(dns_bytes_written <= 0)
-         perror("Warning: error occurred while sending over DNS");
+         args->peer_addr_len = sizeof(struct sockaddr_in6);
+      memset(&args->peer_addr, 0, args->peer_addr_len);
+      args->dns_msg_len = recvfrom(udp_sockfd, args->dns_msg, DNS_MSG_CAPACITY, DNS_FLAGS, &args->peer_addr, &args->peer_addr_len);
 
-      free_ssl:
-         SSL_shutdown(ssl_result.ssl);
-         SSL_free(ssl_result.ssl);
-         SSL_CTX_free(ssl_result.ctx);
-      done:
-         close(tcp_sockfd);
+      if(args->dns_msg_len == -1) {
+         flockfile(stderr);
+         perror("Unable to read from DNS peer");
+         funlockfile(stderr);
+      }
+      if(args->dns_msg_len <= 0 || DNS_MSG_CAPACITY < args->dns_msg_len)
+         continue;
+
+      pthread_retval = pthread_create(&thread, NULL, _handle_request, args);
+      if(pthread_retval != 0) {
+         flockfile(stderr);
+         fprintf(stderr, "Unrecoverable error: unable to create thread: %s\n", strerror(pthread_retval));
+         funlockfile(stderr);
+         free(args);
+         break;
+      }
+      pthread_retval = pthread_detach(thread);
+      if(pthread_retval != 0) {
+         flockfile(stderr);
+         fprintf(stderr, "Unrecoverable error: unable to detach thread: %s\n", strerror(pthread_retval));
+         funlockfile(stderr);
+         free(args);
+         break;
+      }
    }
 }
 

@@ -3,6 +3,12 @@
 
 #include <stdbool.h>
 
-void run_dns_proxy(int udp_sockfd, char *https_server, char *https_port, bool use_ipv4, bool use_ipv6, bool trust_ssl_peer);
+/*
+ * Handles all DNS requests over UDP forever or until
+ * there is an unrecoverable error
+ *
+ * @param udp_sockfd The UDP socket, which should be bound
+ */
+void run_dns_proxy(int udp_sockfd);
 
 #endif // !DNS_PROXY_H

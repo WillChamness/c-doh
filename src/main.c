@@ -18,19 +18,17 @@
 
 #define HTTP_BUFLEN 16 * 1024
 
-CliArgs args;
-
-int init_dns_sockfd(char *bind_addr, char *bind_port, bool use_ipv4, bool use_ipv6) {
+int init_dns_sockfd() {
    int sockfd, bind_err, gai_errno;
    struct addrinfo hints;
    struct addrinfo *result, *rp;
 
-   assert(!(use_ipv4 && use_ipv6));
+   assert(!(CLI_ARGS.use_ipv4 && CLI_ARGS.use_ipv6));
 
    memset(&hints, 0, sizeof(struct addrinfo));
-   if(!use_ipv4 && !use_ipv6)
+   if(!CLI_ARGS.use_ipv4 && !CLI_ARGS.use_ipv6)
       hints.ai_family = AF_UNSPEC; // IPv4 or IPv6
-   else if(use_ipv4)
+   else if(CLI_ARGS.use_ipv4)
       hints.ai_family = AF_INET; //IPv4 only
    else
       hints.ai_family = AF_INET6; // IPv6 only
@@ -38,7 +36,7 @@ int init_dns_sockfd(char *bind_addr, char *bind_port, bool use_ipv4, bool use_ip
    hints.ai_flags = 0;
    hints.ai_protocol = IPPROTO_UDP;
 
-   gai_errno = getaddrinfo(bind_addr, bind_port, &hints, &result);
+   gai_errno = getaddrinfo(CLI_ARGS.bind_addr, CLI_ARGS.bind_port, &hints, &result);
    if(gai_errno != 0) {
       fprintf(stderr, "Unable to get IP info: %s (Errno: %d)\n", gai_strerror(gai_errno), gai_errno);
       return -1;
@@ -58,7 +56,7 @@ int init_dns_sockfd(char *bind_addr, char *bind_port, bool use_ipv4, bool use_ip
    freeaddrinfo(result);
 
    if(rp == NULL) {
-      fprintf(stderr, "Unable to bind to %s:%s\n", bind_addr, bind_port);
+      fprintf(stderr, "Unable to bind to '%s:%s'\n", CLI_ARGS.bind_addr, CLI_ARGS.bind_port);
       return -1;
    }
 
@@ -68,12 +66,12 @@ int init_dns_sockfd(char *bind_addr, char *bind_port, bool use_ipv4, bool use_ip
 int main(int argc, char **argv) {
    int udp_sockfd;
 
-   parse_args(argc, argv, &args);
-   udp_sockfd = init_dns_sockfd(args.bind_address, args.bind_port, args.use_ipv4, args.use_ipv6);
+   parse_args(argc, argv);
+   udp_sockfd = init_dns_sockfd();
 
    if(udp_sockfd != -1) {
-      printf("Listening for DNS requests on %s:%s\n", args.bind_address, args.bind_port);
-      run_dns_proxy(udp_sockfd, args.https_server, args.https_port, args.use_ipv4, args.use_ipv6, args.trust_ssl_peer);
+      printf("Listening for DNS requests on %s:%s\n", CLI_ARGS.bind_addr, CLI_ARGS.bind_port);
+      run_dns_proxy(udp_sockfd);
       close(udp_sockfd);
    }
 
