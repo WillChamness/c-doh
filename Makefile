@@ -6,7 +6,7 @@ CFLAGS = -Wall -Wextra -Wpedantic
 CFLAGS += -Isrc
 CFLAGS += $(shell pkg-config --cflags openssl)
 
-LDFLAGS = $(shell pkg-config --libs openssl)
+LDLIBS = $(shell pkg-config --libs openssl)
 
 SRC_DIR = src
 BUILD_DIR = build/$(MODE)
@@ -18,7 +18,7 @@ DEPS = $(OBJS:.o=.d)
 
 ifeq ($(MODE),dev)
 	CFLAGS += -g -O0 -fsanitize=address,undefined
-	LDFLAGS += -fsanitize=address,undefined
+	LDLIBS += -fsanitize=address,undefined
 endif
 
 ifeq ($(MODE),release)
@@ -36,7 +36,7 @@ release:
 	$(MAKE) MODE=release
 
 $(TARGET): $(OBJS)
-	$(CC) $(LDFLAGS) -o $@ $^
+	$(CC) -o $@ $^ $(LDLIBS)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
