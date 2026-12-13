@@ -1,13 +1,22 @@
 # C-DOH
-This repo contains the code for a minimal DNS-over-HTTPS server written in C.
+
+This repo contains the code for a DNS-over-HTTPS server written in C.
 
 # Dependencies
-A custom HTTP handler is used for the HTTPS client. As a result, the only external dependency
-that this project relies on is `OpenSSL` for encrypting and decrypting data via TLS.
 
-Furthermore, this project relies on POSIX-compliant systems for networking and multithreading.
+- [glibc](https://www.gnu.org/software/libc/) which is standard in many Linux distributions
+- [OpenSSL](https://openssl-library.org/) version 4 for encrypting and decrypting data
+- POSIX-compliant systems for networking and multithreading
+
+# Features
+
+This implementation of DNS and HTTPS is lightweight with minimal dependencies. Instead of using 
+a third-party HTTPS library, this project uses a custom HTTP handler along with a rock-stable
+library for TLS to provide secure, private responses to local DNS queries. `C-DOH` is ideal for
+handling upstream requests from servers that cache responses, such as [dnsmasq](https://dnsmasq.org/doc.html).
 
 # Usage
+
 ```
 Usage: cdoh [https_server] [https_port] [OPTIONS]
 
